@@ -24,6 +24,7 @@ Onleiharr monitors Onleihe products and categories, sends notifications for new 
   - [Environment Overrides](#environment-overrides)
 - [Available Images](#available-images)
 - [Development Image (OIDC beta)](#development-image-oidc-beta)
+- [Test Builds for Branches](#test-builds-for-branches)
 - [Automated Updates](#automated-updates)
 - [Multiple Instances](#multiple-instances)
 - [Data Backup](#data-backup)
@@ -394,6 +395,27 @@ Build locally:
 ```
 
 The dev image is tagged as `dev` on every push to `main` and also has a `oidc-dev-{sha}` tag for reproducibility. Use it to test new OIDC features before they reach a stable release.
+
+### Test Builds for Branches
+
+Test images built from arbitrary branches of any Onleiharr repository (e.g., to evaluate open pull requests) are published automatically as `test-<branch>` tags, where `<branch>` is the branch name with invalid characters replaced by `-` (e.g., `integration/pr-11-notifications` → `test-integration-pr-11-notifications`). Each build also gets a reproducible `test-<branch>-<shortsha>` tag.
+
+Tracked branches are configured in [`.github/branch-builds.conf`](.github/branch-builds.conf) (one `owner/repo|branch` per line). The workflow [`.github/workflows/branch-build.yml`](.github/workflows/branch-build.yml) checks tracked branches daily at 04:00 UTC and only rebuilds a branch if its head changed since the previous build.
+
+Pull a branch test image:
+
+```bash
+docker pull ghcr.io/m1n3rva/dockerized-onleiharr-libgourou:test-integration-pr-11-notifications
+```
+
+Trigger a build on demand via **Actions → Branch Test Builds → Run workflow** with any `owner/repo` and branch, or build locally:
+
+```bash
+./buildimage.sh branch integration/pr-11-notifications
+./buildimage.sh branch nzb-tuxxx/Onleiharr integration/pr-11-notifications
+```
+
+Smoke tests must pass before a branch image is pushed; on failure the previous image remains in place.
 
 ---
 
