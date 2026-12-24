@@ -11,7 +11,7 @@ ARG IMAGE_SUFFIX=""
 
 ENV DEBIAN_FRONTEND=${DEBIAN_FRONTEND}
 
-RUN apt-get update && apt-get install -y git pipx && apt-get clean
+RUN apt-get update && apt-get install -y git pipx libatomic1 && apt-get clean
 
 # Playwright + Chromium browser — heavy (~300MB), rarely changes.
 # Install in a standalone venv first so the browser download is cached

@@ -1,0 +1,173 @@
+name: Branch Test Builds
+
+on:
+  schedule:
+    - cron: "0 4 * * *"  # Daily at 04:00 UTC
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Upstream repository (owner/name)"
+        required: false
+        default: "nzb-tuxxx/Onleiharr"
+      branch:
+        description: "Branch to build"
+        required: false
+        default: "integration/pr-11-notifications"
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build matrix from tracked branches
+        id: set-matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REPO: ${{ inputs.repo }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_BRANCH" ]; then
+            ENTRIES="${INPUT_REPO}|${INPUT_BRANCH}"
+          else
+            ENTRIES=$(grep -vE '^[[:space:]]*(#|$)' .github/branch-builds.conf || true)
+          fi
+
+          MATRIX=$(printf '%s\n' "$ENTRIES" | python3 -c '
+          import sys, json
+          entries = [line.strip() for line in sys.stdin if line.strip() and not line.strip().startswith("#")]
+          items = []
+          for entry in entries:
+              repo, _, branch = entry.partition("|")
+              if repo and branch:
+                  items.append({"repo": repo.strip(), "branch": branch.strip()})
+          print(json.dumps({"include": items}))
+          ')
+
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "Matrix: $MATRIX"
+
+  branch-test-build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    concurrency:
+      group: branch-test-build-${{ matrix.repo }}-${{ matrix.branch }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve branch head
+        id: head
+        env:
+          REPO: ${{ matrix.repo }}
+          BRANCH: ${{ matrix.branch }}
+        run: |
+          set -euo pipefail
+
+          SHA=$(git ls-remote "https://github.com/${REPO}.git" "refs/heads/${BRANCH}" | awk '{print $1}')
+          if [ -z "$SHA" ]; then
+            echo "::error::Branch '${BRANCH}' not found in '${REPO}'"
+            exit 1
+          fi
+
+          SANITIZED=$(printf '%s' "$BRANCH" | sed 's|[^a-zA-Z0-9_.-]|-|g')
+
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "short=${SHA:0:7}" >> "$GITHUB_OUTPUT"
+          echo "sanitized=$SANITIZED" >> "$GITHUB_OUTPUT"
+          echo "tag=test-$SANITIZED" >> "$GITHUB_OUTPUT"
+
+          echo "Head of ${REPO}@${BRANCH}: $SHA"
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check if image is up to date
+        id: check
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.head.outputs.tag }}
+          HEAD_SHA: ${{ steps.head.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          REVISION=$(docker buildx imagetools inspect --format '{{ json .Image }}' "$IMAGE" 2>/dev/null | python3 -c '
+          import json, sys
+          try:
+              data = json.load(sys.stdin)
+              labels = (data.get("config") or {}).get("Labels") or {}
+              print(labels.get("org.opencontainers.image.revision", ""))
+          except Exception:
+              print("")
+          ' || true)
+
+          echo "Existing image revision: '${REVISION:-none}'"
+          echo "Branch head:             '$HEAD_SHA'"
+
+          if [ "$REVISION" = "$HEAD_SHA" ]; then
+            echo "Image is up to date, skipping build."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build image
+        if: steps.check.outputs.skip != 'true'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: false
+          load: true
+          tags: branch-test:${{ steps.head.outputs.sanitized }}
+          build-args: |
+            ONLEIHARR_SOURCE=git+https://github.com/${{ matrix.repo }}.git@${{ matrix.branch }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ matrix.repo }}
+            org.opencontainers.image.revision=${{ steps.head.outputs.sha }}
+            io.onleiharr.branch=${{ matrix.branch }}
+
+      - name: Run smoke tests
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          chmod +x tests/smoke.sh
+          docker run --rm --entrypoint bash -v "${GITHUB_WORKSPACE}/tests:/tests" branch-test:${{ steps.head.outputs.sanitized }} /tests/smoke.sh
+
+      - name: Tag and push images
+        if: steps.check.outputs.skip != 'true'
+        env:
+          SANITIZED: ${{ steps.head.outputs.sanitized }}
+          SHORT: ${{ steps.head.outputs.short }}
+        run: |
+          set -euo pipefail
+
+          BASE="$REGISTRY/$IMAGE_NAME"
+          SRC="branch-test:$SANITIZED"
+
+          docker tag "$SRC" "$BASE:test-$SANITIZED"
+          docker tag "$SRC" "$BASE:test-$SANITIZED-$SHORT"
+
+          docker push "$BASE:test-$SANITIZED"
+          docker push "$BASE:test-$SANITIZED-$SHORT"
+
+          echo "Pushed:"
+          echo "  $BASE:test-$SANITIZED"
+          echo "  $BASE:test-$SANITIZED-$SHORT"
